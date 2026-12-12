@@ -578,7 +578,12 @@ class StoreTest(unittest.TestCase):
             prefix, header, body = (path.parent / filename).read_text().split("---\n", 2)
             self.assertEqual(prefix, "")
             values = dict(line.split(": ", 1) for line in header.splitlines())
-            self.assertEqual(set(values), {field.metadata["label"] for field in fields(ranking.ReportFrontmatter)})
+            required_labels = {
+                field.metadata["label"]
+                for field in fields(ranking.ReportFrontmatter)
+                if field.default is not None or field.name != "compared_to"
+            }
+            self.assertEqual(set(values), required_labels)
             self.assertEqual(
                 values,
                 {
@@ -614,7 +619,12 @@ class StoreTest(unittest.TestCase):
             replace(parameters, period=special).to_lines()[1].split(": ", 1)[1],
             json.dumps(special, ensure_ascii=False),
         )
-        for invalid in ({"accounts_fetched": True}, {"counts_provisional": "true"}, {"snapshot_completed": None}):
+        for invalid in (
+            {"accounts_fetched": True},
+            {"counts_provisional": "true"},
+            {"snapshot_completed": None},
+            {"compared_to": 123},
+        ):
             with self.assertRaises(TypeError):
                 replace(parameters, **invalid).to_lines()
         with self.assertRaises(ValueError):
@@ -697,7 +707,7 @@ class StoreTest(unittest.TestCase):
             patch("builtins.print"),
         ):
             ranking.collect_ranking(PERIOD)
-        loading.assert_called_once_with(PERIOD)
+        loading.assert_called_once_with()
 
     def test_offline_projector_and_writer_lock(self):
         alice = profile()
@@ -748,7 +758,7 @@ class StoreTest(unittest.TestCase):
             patch("builtins.print") as printing,
         ):
             ranking.collect_ranking(PERIOD)
-            self.assertEqual(fetching.call_count, 3)
+            self.assertEqual(fetching.call_count, 2)
             self.assertTrue(any("ETA ~" in call.args[0] for call in printing.call_args_list))
             fetching.reset_mock()
             ranking.collect_ranking(PERIOD)
@@ -758,6 +768,51 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(saved.get("missingUsers"), ["u0"])
         report = (ranking.result_directory(saved) / "README.md").read_text()
         self.assertIn("Accounts unavailable: 1", report)
+
+    def test_render_rankings_includes_change_column_and_compared_to_when_previous_given(self):
+        previous_period: Period = {"from": "2025-10-16T00:00:00Z", "to": "2026-10-16T00:00:00Z"}
+        previous: SnapshotMetadata = {
+            **self.snapshot(
+                [
+                    ranking_user("Alice", 10, 50, 0, "ID-A"),
+                    ranking_user("BobOld", 5, 40, 0, "ID-B"),
+                    ranking_user("Charlie", 1, 20, 0, "ID-C"),
+                    ranking_user("ZeroBefore", 1, 0, 0, "ID-Z"),
+                ]
+            ),
+            **previous_period,
+        }
+        current: SnapshotMetadata = self.snapshot(
+            [
+                ranking_user("BobNew", 5, 60, 0, "ID-B"),
+                ranking_user("Alice", 10, 50, 0, "ID-A"),
+                ranking_user("Charlie", 1, 50, 0, "ID-C"),
+                ranking_user("Newcomer", 2, 10, 0, "ID-N"),
+                ranking_user("ZeroBefore", 1, 5, 0, "ID-Z"),
+            ]
+        )
+        path = ranking.render_rankings(current, previous=previous)
+        for filename in ("README.md", "visible-full.md", "total-full.md"):
+            content = (path.parent / filename).read_text()
+            self.assertIn('Compared to: "2025-10-16 — 2026-10-16"', content)
+            self.assertIn("| Rank | Change | User |", content)
+        readme = path.read_text()
+        # BobNew (id=ID-B) rose from rank 2 to 1; Alice & Charlie tied at rank 2 (Alice was 1, Charlie was 3).
+        self.assertIn("| 1 | ▲ 1 | [BobNew](https://github.com/BobNew) |", readme)
+        self.assertIn("| 2 | ▼ 1 | [Alice](https://github.com/Alice) |", readme)
+        self.assertIn("| 2 | ▲ 1 | [Charlie](https://github.com/Charlie) |", readme)
+        self.assertIn("| 4 | NEW | [Newcomer](https://github.com/Newcomer) |", readme)
+        self.assertIn("| 5 | NEW | [ZeroBefore](https://github.com/ZeroBefore) |", readme)
+
+        # Unchanged rank renders "—"
+        same_path = ranking.render_rankings(previous, previous=previous)
+        self.assertIn("| 1 | — | [Alice](https://github.com/Alice) |", same_path.read_text())
+
+        # First snapshot (previous=None) omits Compared to and Change
+        first_path = ranking.render_rankings(previous, previous=None)
+        first_text = first_path.read_text()
+        self.assertNotIn("Compared to:", first_text)
+        self.assertNotIn("| Change |", first_text)
 
 
 if __name__ == "__main__":

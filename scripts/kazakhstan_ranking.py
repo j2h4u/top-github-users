@@ -1,18 +1,20 @@
 """Contribution rankings for inclusive UTC calendar dates; standard library only."""
 
 import argparse
+import concurrent.futures
 import datetime
 import fcntl
 import hashlib
 import http.client
 import json
+import math
 import os
 import tempfile
+import threading
 import time
 import urllib.error
-import urllib.request
-from collections.abc import Mapping
-from contextlib import closing, suppress
+from collections.abc import Iterator, Mapping
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field, fields
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -44,11 +46,144 @@ contributionsCollection(from: $from, to: $to) {
 next_request_at = 0.0
 refresh_cache = False
 API_ATTEMPTS = 5
+HTTP_BAD_REQUEST = 400
 HTTP_FORBIDDEN = 403
 HTTP_TOO_MANY_REQUESTS = 429
 SEARCH_RESULT_LIMIT = 1000
+CONTRIBUTION_BATCH_SIZE = 25
+LOW_RATE_LIMIT_THRESHOLD = 100
 FEBRUARY = 2
 LEAP_DAY = 29
+
+_store_lock = threading.Lock()
+_thread_local = threading.local()
+_connections_lock = threading.Lock()
+_open_connections: list[http.client.HTTPSConnection] = []
+
+
+class AdaptiveLimiter:
+    """Thread-safe AIMD concurrency limiter driven by GitHub rate-limit headers."""
+
+    def __init__(
+        self,
+        min_concurrency: int = 1,
+        max_concurrency: int = 3,
+        initial_concurrency: int = 2,
+        ramp_up_after: int = 10,
+    ) -> None:
+        self.min_concurrency = min_concurrency
+        self.max_concurrency = max_concurrency
+        self.limit = initial_concurrency
+        self.ramp_up_after = ramp_up_after
+        self.in_flight = 0
+        self.success_streak = 0
+        self._logged_wait_until = 0.0
+        self._condition = threading.Condition()
+
+    def reset(self, initial_concurrency: int = 2) -> None:
+        with self._condition:
+            self.limit = initial_concurrency
+            self.in_flight = 0
+            self.success_streak = 0
+            self._logged_wait_until = 0.0
+            self._condition.notify_all()
+
+    @contextmanager
+    def slot(self) -> Iterator[None]:
+        global next_request_at
+        while True:
+            should_log = False
+            with self._condition:
+                while self.in_flight >= self.limit:
+                    self._condition.wait()
+                wait = next_request_at - time.time()
+                if wait <= 0:
+                    self.in_flight += 1
+                    break
+                if next_request_at > self._logged_wait_until:
+                    self._logged_wait_until = next_request_at
+                    should_log = True
+            if should_log:
+                print(f"GitHub retry/limit; waiting {wait:.1f}s", flush=True)
+            time.sleep(wait)
+            with self._condition:
+                if next_request_at - time.time() <= wait:
+                    next_request_at = 0.0
+        try:
+            yield
+        finally:
+            with self._condition:
+                self.in_flight -= 1
+                self._condition.notify_all()
+
+    def on_success(self, headers: Mapping[str, str]) -> None:
+        global next_request_at
+        remaining: int | None = None
+        if "x-ratelimit-remaining" in headers:
+            with suppress(ValueError):
+                remaining = int(headers["x-ratelimit-remaining"])
+        with self._condition:
+            if remaining == 0:
+                next_request_at = max(next_request_at, time.time() + retry_delay(headers, 0, True))
+                self.limit = self.min_concurrency
+                self.success_streak = 0
+                return
+            if remaining is not None and remaining < LOW_RATE_LIMIT_THRESHOLD:
+                self.success_streak = 0
+                return
+            self.success_streak += 1
+            if self.success_streak >= self.ramp_up_after and self.limit < self.max_concurrency:
+                self.limit += 1
+                self.success_streak = 0
+
+    def on_throttle(self, delay: float, limited: bool) -> None:
+        global next_request_at
+        with self._condition:
+            if limited:
+                self.limit = max(self.min_concurrency, self.limit // 2)
+                self.success_streak = 0
+            next_request_at = max(next_request_at, time.time() + delay)
+
+
+limiter = AdaptiveLimiter()
+
+
+def _get_connection() -> http.client.HTTPSConnection:
+    connection = cast(http.client.HTTPSConnection | None, getattr(_thread_local, "connection", None))
+    if connection is None:
+        connection = http.client.HTTPSConnection("api.github.com", timeout=90)
+        _thread_local.connection = connection
+        with _connections_lock:
+            _open_connections.append(connection)
+    return connection
+
+
+def _discard_connection() -> None:
+    connection = cast(http.client.HTTPSConnection | None, getattr(_thread_local, "connection", None))
+    if connection is not None:
+        _thread_local.connection = None
+        with _connections_lock, suppress(ValueError):
+            _open_connections.remove(connection)
+        with suppress(OSError):
+            connection.close()
+
+
+def close_connections() -> None:
+    with _connections_lock:
+        connections = list(_open_connections)
+        _open_connections.clear()
+    for connection in connections:
+        with suppress(OSError):
+            connection.close()
+    _thread_local.connection = None
+
+
+def _post_graphql(payload: bytes, headers: dict[str, str]) -> tuple[int, Mapping[str, str], bytes]:
+    connection = _get_connection()
+    connection.request("POST", "/graphql", body=payload, headers=headers)
+    response = connection.getresponse()
+    body = response.read()
+    return response.status, cast(Mapping[str, str], response.headers), body
 
 
 def cache_key(key: object) -> str:
@@ -135,15 +270,21 @@ def fetch_users(profiles: list[Profile], period: Period) -> dict[str, ObservedUs
         data = fetch_api(
             "query($from: DateTime!, $to: DateTime!) { " + fields + " }", {"from": period["from"], "to": period["to"]}
         )
-    except RuntimeError as error:
-        if "RESOURCE_LIMITS_EXCEEDED" not in str(error) or len(missing) == 1:
+    except (RuntimeError, TimeoutError) as error:
+        message = str(error).lower()
+        splittable = isinstance(error, TimeoutError) or any(
+            term in message
+            for term in ("resource_limits_exceeded", "timeout", "something went wrong", "http 502", "http 504")
+        )
+        if not splittable or len(missing) == 1:
             raise
         middle = len(missing) // 2
         users.update(fetch_users(missing[:middle], period))
         users.update(fetch_users(missing[middle:], period))
         return users
     valid = validate_fetched_users(data, missing)
-    saved = store.save_observations(credential_scope(), period, valid)
+    with _store_lock:
+        saved = store.save_observations(credential_scope(), period, valid)
     for i, profile in enumerate(missing):
         user = cast(ApiUser | None, data[f"u{i}"])
         if user is not None:
@@ -173,49 +314,41 @@ def retry_delay(headers: Mapping[str, str], attempt: int, limited: bool) -> floa
 
 
 def fetch_api(query: str, variables: dict[str, str | None]) -> dict[str, object]:
-    global next_request_at
-    request = urllib.request.Request(
-        "https://api.github.com/graphql",
-        json.dumps({"query": query, "variables": variables}).encode(),
-        {
-            "Authorization": "Bearer " + os.environ["GH_TOKEN"],
-            "Content-Type": "application/json",
-            "User-Agent": "kazakhstan-ranking",
-        },
-    )
+    payload = json.dumps({"query": query, "variables": variables}).encode()
+    headers = {
+        "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+        "Content-Type": "application/json",
+        "User-Agent": "kazakhstan-ranking",
+    }
     for attempt in range(API_ATTEMPTS):
-        wait = next_request_at - time.time()
-        if wait > 0:
-            print(f"GitHub retry/limit; waiting {wait:.1f}s", flush=True)
-            time.sleep(wait)
-        next_request_at = 0.0
-        limited, headers = False, {}
-        failure = None
+        limited, response_headers = False, {}
+        failure: object = None
         try:
-            with cast(http.client.HTTPResponse, urllib.request.urlopen(request, timeout=90)) as stream:
-                headers = cast(Mapping[str, str], stream.headers)
-                result = cast(GraphQLResponse, json.load(stream))
-            if headers.get("x-ratelimit-remaining") == "0":
-                next_request_at = time.time() + retry_delay(headers, attempt, True)
-            result_data, limited, failure = _graphql_response(result)
-            if result_data is not None:
-                return result_data
-        except urllib.error.HTTPError as error:
-            with closing(error):
-                failure = error
-                headers, limited = _http_retry_details(error)
+            with limiter.slot():
+                status, response_headers, body = _post_graphql(payload, headers)
+            if status >= HTTP_BAD_REQUEST:
+                limited = _http_status_retry_details(status, response_headers, body)
+                failure = f"HTTP {status}"
+            else:
+                result = cast(GraphQLResponse, json.loads(body))
+                result_data, limited, failure = _graphql_response(result)
+                if result_data is not None:
+                    limiter.on_success(response_headers)
+                    return result_data
         except (
             urllib.error.URLError,
             TimeoutError,
-            http.client.IncompleteRead,
+            http.client.HTTPException,
             ConnectionError,
+            OSError,
             json.JSONDecodeError,
             UnicodeDecodeError,
         ) as error:
+            _discard_connection()
             failure = error
         if attempt == API_ATTEMPTS - 1:
             raise RuntimeError(f"GitHub request failed after five attempts: {failure}")
-        next_request_at = max(next_request_at, time.time() + retry_delay(headers, attempt, limited))
+        limiter.on_throttle(retry_delay(response_headers, attempt, limited), limited)
     raise RuntimeError("GitHub request retry loop ended unexpectedly")
 
 
@@ -256,22 +389,21 @@ def _only_missing_alias_errors(errors: list[GraphQLError], data: object) -> bool
     return True
 
 
-def _http_retry_details(error: urllib.error.HTTPError) -> tuple[Mapping[str, str], bool]:
-    headers = cast(Mapping[str, str], error.headers or {})
-    if error.code in (HTTP_FORBIDDEN, HTTP_TOO_MANY_REQUESTS):
-        body = error.read().decode("utf-8", errors="replace")
+def _http_status_retry_details(status: int, headers: Mapping[str, str], body: bytes) -> bool:
+    if status in (HTTP_FORBIDDEN, HTTP_TOO_MANY_REQUESTS):
+        text = body.decode("utf-8", errors="replace")
         limited = (
-            error.code == HTTP_TOO_MANY_REQUESTS
+            status == HTTP_TOO_MANY_REQUESTS
             or headers.get("Retry-After") is not None
             or headers.get("x-ratelimit-remaining") == "0"
-            or any(term in body.lower() for term in ("rate limit", "abuse", "temporarily"))
+            or any(term in text.lower() for term in ("rate limit", "abuse", "temporarily"))
         )
         if not limited:
-            raise RuntimeError(f"GitHub HTTP 403: {body}") from error
-        return headers, limited
-    if error.code not in (500, 502, 503, 504):
-        raise error
-    return headers, False
+            raise RuntimeError(f"GitHub HTTP {status}: {text}")
+        return limited
+    if status not in (500, 502, 503, 504):
+        raise RuntimeError(f"GitHub HTTP {status}: {body.decode('utf-8', errors='replace')}")
+    return False
 
 
 def _parse_period_dates(start_value: str, end_value: str) -> tuple[datetime.datetime, datetime.datetime]:
@@ -313,36 +445,74 @@ class ReportFrontmatter:
     accounts_fetched: int = field(metadata={"label": "Accounts included"})
     counts_provisional: bool = field(metadata={"label": "Last day may be incomplete"})
     unavailable_accounts: int = field(metadata={"label": "Accounts unavailable"})
+    compared_to: str | None = field(default=None, metadata={"label": "Compared to"})
 
     def to_lines(self) -> list[str]:
         lines = ["---"]
         for schema_field in fields(self):
             value = cast(object, getattr(self, schema_field.name))
-            expected_type = cast(type[object], schema_field.type)
             label = cast(str, schema_field.metadata["label"])
-            if type(value) is not expected_type:
-                raise TypeError(f"Invalid frontmatter field {schema_field.name}: expected {expected_type.__name__}")
-            if expected_type is int and type(value) is int and value < 0:
-                raise ValueError(f"Invalid frontmatter field {schema_field.name}: expected a nonnegative count")
-            # JSON scalars are valid YAML and safely quote timestamps and special characters.
-            if expected_type is bool:
-                value = "Yes" if value else "No"
+            if schema_field.default is None:
+                if value is None:
+                    continue
+                if type(value) is not str:
+                    raise TypeError(f"Invalid frontmatter field {schema_field.name}: expected str")
+            else:
+                expected_type = cast(type[object], schema_field.type)
+                if type(value) is not expected_type:
+                    raise TypeError(f"Invalid frontmatter field {schema_field.name}: expected {expected_type.__name__}")
+                if expected_type is int and type(value) is int and value < 0:
+                    raise ValueError(f"Invalid frontmatter field {schema_field.name}: expected a nonnegative count")
+                # JSON scalars are valid YAML and safely quote timestamps and special characters.
+                if expected_type is bool:
+                    value = "Yes" if value else "No"
             lines.append(f"{label}: {json.dumps(value, ensure_ascii=False)}")
         return [*lines, "---", ""]
 
 
-def render_rankings(metadata: SnapshotMetadata) -> Path:
+def _period_label(metadata: SnapshotMetadata) -> str:
+    return " — ".join(datetime.datetime.fromisoformat(metadata[key]).date().isoformat() for key in ("from", "to"))
+
+
+def _ranked_users(users: list[RankingUser], metric: str) -> list[tuple[int, RankingUser]]:
+    ranking = sorted(users, key=lambda u: (-contribution_count(u, metric), -u["followers"], u["login"].lower()))
+    ranked: list[tuple[int, RankingUser]] = []
+    previous = None
+    current_rank = 0
+    for position, user in enumerate(ranking, 1):
+        count = contribution_count(user, metric)
+        if count != previous:
+            current_rank = position
+        previous = count
+        if count > 0:
+            ranked.append((current_rank, user))
+    return ranked
+
+
+def _format_rank_change(current_rank: int, previous_rank: int | None) -> str:
+    if previous_rank is None:
+        return "NEW"
+    delta = previous_rank - current_rank
+    if delta > 0:
+        return f"▲ {delta}"
+    if delta < 0:
+        return f"▼ {-delta}"
+    return "—"
+
+
+def render_rankings(metadata: SnapshotMetadata, previous: SnapshotMetadata | None = None) -> Path:
     for user in metadata["users"]:
         store.validate_counts(user["totalContributions"], user["restrictedContributionsCount"])
     label = "Visible to acquisition viewer"
     parameters = ReportFrontmatter(
-        period=" — ".join(datetime.datetime.fromisoformat(metadata[key]).date().isoformat() for key in ("from", "to")),
+        period=_period_label(metadata),
         snapshot_completed=datetime.datetime.fromisoformat(metadata["generatedAt"])
         .astimezone(datetime.UTC)
         .strftime("%Y-%m-%d %H:%M:%S UTC"),
         accounts_fetched=len(metadata["users"]),
         counts_provisional=metadata.get("countsProvisional", False),
         unavailable_accounts=len(metadata.get("missingUsers", [])),
+        compared_to=_period_label(previous) if previous is not None else None,
     )
     lines = [
         *parameters.to_lines(),
@@ -363,22 +533,31 @@ def render_rankings(metadata: SnapshotMetadata) -> Path:
         ("visibleContributions", label, "visible-full.md"),
         ("totalContributions", "Total", "total-full.md"),
     ]:
-        ranking = sorted(
-            metadata["users"], key=lambda u: (-contribution_count(u, metric), -u["followers"], u["login"].lower())
+        previous_ranks = (
+            {user["id"]: rank for rank, user in _ranked_users(previous["users"], metric)}
+            if previous is not None
+            else None
         )
-        table = [
-            f"| Rank | User | {label} | Restricted detail | Total | Followers |",
-            "| --- | --- | --- | --- | --- | --- |",
-        ]
+        if previous_ranks is not None:
+            table = [
+                f"| Rank | Change | User | {label} | Restricted detail | Total | Followers |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        else:
+            table = [
+                f"| Rank | User | {label} | Restricted detail | Total | Followers |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
         rows = []
-        previous = None
-        current_rank = 0
-        for position, user in enumerate(ranking, 1):
-            count = contribution_count(user, metric)
-            if count != previous:
-                current_rank = position
-            previous = count
-            if count > 0:
+        for current_rank, user in _ranked_users(metadata["users"], metric):
+            if previous_ranks is not None:
+                change = _format_rank_change(current_rank, previous_ranks.get(user["id"]))
+                rows.append(
+                    f"| {current_rank} | {change} | [{user['login']}](https://github.com/{user['login']}) | "
+                    f"{contribution_count(user, 'visibleContributions')} | {user['restrictedContributionsCount']} | "
+                    f"{user['totalContributions']} | {user['followers']} |"
+                )
+            else:
                 rows.append(
                     f"| {current_rank} | [{user['login']}](https://github.com/{user['login']}) | "
                     f"{contribution_count(user, 'visibleContributions')} | {user['restrictedContributionsCount']} | "
@@ -498,7 +677,8 @@ class ProfileSearch:
         self, low: int, high: int, created_start: datetime.date | None, created_end: datetime.date | None
     ) -> None:
         if low != high:
-            middle = (low + high) // 2
+            # Geometric midpoint splits dense low-follower buckets in far fewer steps than linear halving.
+            middle = max(low, min(high - 1, math.isqrt((low + 1) * (high + 1)) - 1))
             self.collect(low, middle)
             self.collect(middle + 1, high)
             return
@@ -506,7 +686,9 @@ class ProfileSearch:
         end = created_end or datetime.datetime.now(datetime.UTC).date()
         if start == end:
             raise RuntimeError(f"Search limit exceeded at {low} followers on {start}")
-        middle = start + (end - start) // 2
+        # Account creation skews heavily toward recent years, so split 2/3 toward the end.
+        span = (end - start).days
+        middle = start + datetime.timedelta(days=min(span - 1, (span * 2) // 3))
         self.collect(low, high, start, middle)
         self.collect(low, high, middle + datetime.timedelta(days=1), end)
 
@@ -595,12 +777,23 @@ def collect_ranking(period: Period, expand: bool = False) -> None:
     missing = [profile for profile in profiles if profile["login"].lower() not in users]
     print(f"Contributions cached: {len(users)}/{len(profiles)}; to fetch: {len(missing)}", flush=True)
     fetching_started = time.monotonic()
-    for start in range(0, len(missing), 20):
-        users.update(fetch_users(missing[start : start + 20], period))
-        completed = min(start + 20, len(missing))
-        elapsed = time.monotonic() - fetching_started
-        eta = datetime.timedelta(seconds=round(elapsed * (len(missing) - completed) / completed))
-        print(f"Contributions fetched: {len(users)}/{len(profiles)}; ETA ~{eta}", flush=True)
+    batches = [
+        missing[start : start + CONTRIBUTION_BATCH_SIZE] for start in range(0, len(missing), CONTRIBUTION_BATCH_SIZE)
+    ]
+    completed_batches = 0
+    if batches:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=limiter.max_concurrency) as executor:
+            futures = [executor.submit(fetch_users, batch, period) for batch in batches]
+            for future in concurrent.futures.as_completed(futures):
+                users.update(future.result())
+                completed_batches += 1
+                completed_users = min(completed_batches * CONTRIBUTION_BATCH_SIZE, len(missing))
+                elapsed = time.monotonic() - fetching_started
+                eta = datetime.timedelta(seconds=round(elapsed * (len(missing) - completed_users) / completed_users))
+                print(
+                    f"Contributions fetched: {len(users)}/{len(profiles)}; concurrency={limiter.limit}; ETA ~{eta}",
+                    flush=True,
+                )
     records: list[RankingUser] = [{**user, "followers": user["followers"]["totalCount"]} for user in users.values()]
     unavailable_users: list[UnavailableUser] = [
         {
@@ -628,8 +821,10 @@ def collect_ranking(period: Period, expand: bool = False) -> None:
         raise RuntimeError("Account names changed during collection; refresh the search before retrying")
     store.save_snapshot(metadata)
     # Project the committed database, never an uncommitted in-memory candidate.
-    saved = store.load_snapshots(period)[0]
-    path = render_rankings(saved)
+    snapshots = store.load_snapshots()
+    index = next(i for i, item in enumerate(snapshots) if item["from"] == period["from"] and item["to"] == period["to"])
+    previous = snapshots[index - 1] if index > 0 else None
+    path = render_rankings(snapshots[index], previous=previous)
     print(f"Completed in {time.monotonic() - started:.1f}s; report: {path}", flush=True)
 
 
@@ -639,14 +834,19 @@ def main():
     refresh_cache = period.pop("_refresh", False) if period is not None else False
     with closing(store.connect()):
         pass
-    # Serialize collection and projection without holding a database transaction during HTTP.
-    with store.DATABASE.open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if period is None:
-            for metadata in store.load_snapshots():
-                print(render_rankings(metadata))
-        else:
-            collect_ranking(period, expand=period.pop("_expand", False))
+    try:
+        # Serialize collection and projection without holding a database transaction during HTTP.
+        with store.DATABASE.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if period is None:
+                snapshots = store.load_snapshots()
+                for index, metadata in enumerate(snapshots):
+                    previous = snapshots[index - 1] if index > 0 else None
+                    print(render_rankings(metadata, previous=previous))
+            else:
+                collect_ranking(period, expand=period.pop("_expand", False))
+    finally:
+        close_connections()
 
 
 if __name__ == "__main__":
