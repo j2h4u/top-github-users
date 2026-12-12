@@ -1,9 +1,12 @@
 """Private durable observations and complete report snapshots."""
 
+import fcntl
 import json
 import sqlite3
+import threading
 import time
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -11,6 +14,7 @@ from typing import cast
 from ranking_types import ApiUser, ObservedUser, Period, Profile, RankingUser, SnapshotMetadata, UnavailableUser
 
 DATABASE = Path("data/rankings.sqlite3")
+_write_lock = threading.Lock()
 
 ObservationRow = tuple[int, str, float, int, int, str]
 SnapshotObservationRow = tuple[int, int, str, str, str]
@@ -57,7 +61,7 @@ def validate_counts(total: int, restricted: int) -> None:
 
 def save_observations(scope: str, period: Period, users: list[ApiUser]) -> dict[str, int]:
     saved: dict[str, int] = {}
-    with closing(connect()) as connection, connection:
+    with _write_lock, closing(connect()) as connection, connection:
         for user in users:
             counts = user["contributionsCollection"]
             total = counts["contributionCalendar"]["totalContributions"]
@@ -73,6 +77,39 @@ def save_observations(scope: str, period: Period, users: list[ApiUser]) -> dict[
                 raise RuntimeError("SQLite did not return the saved observation ID")
             saved[user["id"]] = cursor.lastrowid
     return saved
+
+
+def read_response_cache(key: str, ttl: float | None, *, now: float | None = None) -> dict[str, object] | None:
+    current_time = time.time() if now is None else now
+    with _write_lock, closing(connect()) as connection:
+        row = cast(
+            tuple[float, str] | None,
+            connection.execute("SELECT fetched_at, data FROM responses WHERE key = ?", (key,)).fetchone(),
+        )
+    if row is not None and (ttl is None or 0 <= current_time - row[0] < ttl):
+        return {**cast(dict[str, object], json.loads(row[1])), "_fetchedAt": row[0]}
+    return None
+
+
+def write_response_cache(
+    entries: dict[str, dict[str, object]], *, now: float | None = None, retention_seconds: float = 86400
+) -> None:
+    current_time = time.time() if now is None else now
+    with _write_lock, closing(connect()) as connection, connection:
+        connection.execute("DELETE FROM responses WHERE fetched_at < ?", (current_time - retention_seconds,))
+        connection.executemany(
+            "INSERT OR REPLACE INTO responses VALUES (?, ?, ?)",
+            [(key, current_time, json.dumps(data, separators=(",", ":"))) for key, data in entries.items()],
+        )
+
+
+@contextmanager
+def exclusive_lock() -> Iterator[None]:
+    with closing(connect()):
+        pass
+    with DATABASE.open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 def cached_observations(

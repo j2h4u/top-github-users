@@ -713,10 +713,8 @@ class StoreTest(unittest.TestCase):
         alice = profile()
         self.seed_snapshot([alice])
         self.rebuild_reports_offline()
-        with store.DATABASE.open("rb") as lock:
-            ranking.fcntl.flock(lock, ranking.fcntl.LOCK_EX | ranking.fcntl.LOCK_NB)
-            with self.assertRaises(BlockingIOError):
-                self.rebuild_reports_offline()
+        with store.exclusive_lock(), self.assertRaises(BlockingIOError):
+            self.rebuild_reports_offline()
 
     def test_expand_retains_expired_snapshot_counts_and_fetches_new_identity_only(self):
         alice = profile()
@@ -813,6 +811,18 @@ class StoreTest(unittest.TestCase):
         first_text = first_path.read_text()
         self.assertNotIn("Compared to:", first_text)
         self.assertNotIn("| Change |", first_text)
+
+    def test_pure_calculations_and_response_cache_barrier(self):
+        metadata = self.snapshot([ranking_user("Alice", 1, 12, 3, "ID-A")])
+        reports = ranking.build_report_files(metadata)
+        self.assertEqual(list(reports), ["visible-full.md", "total-full.md", "README.md"])
+        self.assertIn("[Alice](https://github.com/Alice)", reports["README.md"])
+        self.assertIsNone(ranking.contribution_ttl(PERIOD, today=datetime.date(2026, 9, 18)))
+        self.assertEqual(ranking.contribution_ttl(PERIOD, today=datetime.date(2026, 9, 17)), 3600)
+
+        store.write_response_cache({"k": {"ok": True}}, now=1000.0)
+        self.assertEqual(store.read_response_cache("k", 60, now=1050.0), {"ok": True, "_fetchedAt": 1000.0})
+        self.assertIsNone(store.read_response_cache("k", 60, now=1060.0))
 
 
 if __name__ == "__main__":

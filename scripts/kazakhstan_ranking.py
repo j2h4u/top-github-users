@@ -3,7 +3,6 @@
 import argparse
 import concurrent.futures
 import datetime
-import fcntl
 import hashlib
 import http.client
 import json
@@ -14,7 +13,7 @@ import threading
 import time
 import urllib.error
 from collections.abc import Iterator, Mapping
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, fields
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -55,7 +54,6 @@ LOW_RATE_LIMIT_THRESHOLD = 100
 FEBRUARY = 2
 LEAP_DAY = 29
 
-_store_lock = threading.Lock()
 _thread_local = threading.local()
 _connections_lock = threading.Lock()
 _open_connections: list[http.client.HTTPSConnection] = []
@@ -193,30 +191,20 @@ def cache_key(key: object) -> str:
     return scope + "/" + digest
 
 
-def contribution_ttl(period: Period) -> int | None:
-    historical = datetime.datetime.fromisoformat(period["to"]).date() < datetime.datetime.now(datetime.UTC).date()
+def contribution_ttl(period: Period, *, today: datetime.date | None = None) -> int | None:
+    current_day = datetime.datetime.now(datetime.UTC).date() if today is None else today
+    historical = datetime.datetime.fromisoformat(period["to"]).date() < current_day
     return None if historical else 3600
 
 
 def read_cache(key: str, ttl: int | None) -> dict[str, object] | None:
-    if not refresh_cache:
-        with _store_lock, closing(store.connect()) as connection:
-            row = cast(
-                tuple[float, str] | None,
-                connection.execute("SELECT fetched_at, data FROM responses WHERE key = ?", (key,)).fetchone(),
-            )
-        if row is not None and (ttl is None or 0 <= time.time() - row[0] < ttl):
-            return {**cast(dict[str, object], json.loads(row[1])), "_fetchedAt": row[0]}
-    return None
+    if refresh_cache:
+        return None
+    return store.read_response_cache(key, ttl)
 
 
 def write_cache(entries: dict[str, dict[str, object]]) -> None:
-    with _store_lock, closing(store.connect()) as connection, connection:
-        connection.execute("DELETE FROM responses WHERE fetched_at < ?", (time.time() - 86400,))
-        connection.executemany(
-            "INSERT OR REPLACE INTO responses VALUES (?, ?, ?)",
-            [(key, time.time(), json.dumps(data, separators=(",", ":"))) for key, data in entries.items()],
-        )
+    store.write_response_cache(entries)
 
 
 def api(query: str, variables: dict[str, str | None]) -> dict[str, object]:
@@ -283,8 +271,7 @@ def fetch_users(profiles: list[Profile], period: Period) -> dict[str, ObservedUs
         users.update(fetch_users(missing[middle:], period))
         return users
     valid = validate_fetched_users(data, missing)
-    with _store_lock:
-        saved = store.save_observations(credential_scope(), period, valid)
+    saved = store.save_observations(credential_scope(), period, valid)
     for i, profile in enumerate(missing):
         user = cast(ApiUser | None, data[f"u{i}"])
         if user is not None:
@@ -500,7 +487,7 @@ def _format_rank_change(current_rank: int, previous_rank: int | None) -> str:
     return "—"
 
 
-def render_rankings(metadata: SnapshotMetadata, previous: SnapshotMetadata | None = None) -> Path:
+def build_report_files(metadata: SnapshotMetadata, previous: SnapshotMetadata | None = None) -> dict[str, str]:
     for user in metadata["users"]:
         store.validate_counts(user["totalContributions"], user["restrictedContributionsCount"])
     label = "Visible to acquisition viewer"
@@ -577,7 +564,10 @@ def render_rankings(metadata: SnapshotMetadata, previous: SnapshotMetadata | Non
         )
     # Publish the summary last, after both full tables have been prepared.
     reports["README.md"] = "\n".join(summary)
-    directory = result_directory(metadata)
+    return reports
+
+
+def _publish_report_files(directory: Path, reports: Mapping[str, str]) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     prepared = {}
     try:
@@ -595,6 +585,10 @@ def render_rankings(metadata: SnapshotMetadata, previous: SnapshotMetadata | Non
         for temporary in prepared.values():
             temporary.unlink(missing_ok=True)
     return directory / "README.md"
+
+
+def render_rankings(metadata: SnapshotMetadata, previous: SnapshotMetadata | None = None) -> Path:
+    return _publish_report_files(result_directory(metadata), build_report_files(metadata, previous=previous))
 
 
 def parse_period(arguments: list[str] | None = None) -> Period | None:
@@ -669,14 +663,19 @@ SearchPartition = tuple[str, int, int, datetime.date | None, datetime.date | Non
 
 
 def _split_bounds(
-    low: int, high: int, created_start: datetime.date | None, created_end: datetime.date | None
+    low: int,
+    high: int,
+    created_start: datetime.date | None,
+    created_end: datetime.date | None,
+    *,
+    today: datetime.date | None = None,
 ) -> list[tuple[int, int, datetime.date | None, datetime.date | None]]:
     if low != high:
         # Geometric midpoint splits dense low-follower buckets in far fewer steps than linear halving.
         middle = max(low, min(high - 1, math.isqrt((low + 1) * (high + 1)) - 1))
         return [(low, middle, None, None), (middle + 1, high, None, None)]
     start = created_start or datetime.date(2008, 1, 1)
-    end = created_end or datetime.datetime.now(datetime.UTC).date()
+    end = created_end or (datetime.datetime.now(datetime.UTC).date() if today is None else today)
     if start == end:
         raise RuntimeError(f"Search limit exceeded at {low} followers on {start}")
     # Account creation skews heavily toward recent years, so split 2/3 toward the end.
@@ -754,24 +753,14 @@ def _fetch_max_followers(base: str) -> int | None:
     return maximum[0]["followers"]["totalCount"]
 
 
-def collect_profiles() -> tuple[list[Profile], list[dict[str, str | int]]]:
-    config = cast(Config, json.loads(Path("config.json").read_text(encoding="utf-8")))
-    country = config["locations"][0]
+def _location_search_bases(country: LocationConfig) -> list[str]:
     locations = list(
         dict.fromkeys(
             place.lower() for place in [country["country"], *country["cities"], *country.get("locationAliases", [])]
         )
     )
-    query = """query($q: String!, $cursor: String) {
-      search(type: USER, query: $q, first: 100, after: $cursor) {
-        userCount pageInfo { hasNextPage endCursor }
-        nodes { ... on User { id login location followers { totalCount } } }
-      }
-    }"""
-    search = ProfileSearch(query, country)
-
     # Bound location groups so expanding aliases does not exceed GitHub search limits.
-    bases = [
+    return [
         "type:user "
         + " ".join(
             "location:" + (json.dumps(place, ensure_ascii=False) if " " in place else place)
@@ -779,6 +768,19 @@ def collect_profiles() -> tuple[list[Profile], list[dict[str, str | int]]]:
         )
         for offset in range(0, len(locations), 12)
     ]
+
+
+def collect_profiles() -> tuple[list[Profile], list[dict[str, str | int]]]:
+    config = cast(Config, json.loads(Path("config.json").read_text(encoding="utf-8")))
+    country = config["locations"][0]
+    query = """query($q: String!, $cursor: String) {
+      search(type: USER, query: $q, first: 100, after: $cursor) {
+        userCount pageInfo { hasNextPage endCursor }
+        nodes { ... on User { id login location followers { totalCount } } }
+      }
+    }"""
+    search = ProfileSearch(query, country)
+    bases = _location_search_bases(country)
     with concurrent.futures.ThreadPoolExecutor(max_workers=limiter.max_concurrency) as executor:
         max_futures = [executor.submit(_fetch_max_followers, base) for base in bases]
         initial_tasks: list[SearchPartition] = []
@@ -870,12 +872,9 @@ def main():
     global refresh_cache
     period = parse_period()
     refresh_cache = period.pop("_refresh", False) if period is not None else False
-    with closing(store.connect()):
-        pass
     try:
         # Serialize collection and projection without holding a database transaction during HTTP.
-        with store.DATABASE.open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with store.exclusive_lock():
             if period is None:
                 snapshots = store.load_snapshots()
                 for index, metadata in enumerate(snapshots):
