@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
@@ -52,6 +52,12 @@ def connect() -> sqlite3.Connection:
             CHECK((status = 'ok') = (observation_id IS NOT NULL)));
     """)
     return connection
+
+
+def _period_closed_at(period_to: str) -> float:
+    parsed = datetime.fromisoformat(period_to)
+    utc_value = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return (utc_value.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
 
 
 def validate_counts(total: int, restricted: int) -> None:
@@ -135,9 +141,7 @@ def cached_observations(
                 (scope, period["from"], period["to"], *batch),
             ).fetchall()
             rows.extend(cast(list[ObservationRow], batch_rows))
-    closed_at = (
-        datetime.fromisoformat(period["to"]).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    ).timestamp()
+    closed_at = _period_closed_at(period["to"])
     now = time.time()
     by_id = {
         user_id: (identifier, total, restricted, login, fetched)
@@ -169,7 +173,7 @@ def save_snapshot(metadata: SnapshotMetadata) -> None:
         for key, value in metadata.items()
         if key not in ("from", "to", "generatedAt", "users", "missingUsers", "unavailableUsers")
     }
-    with closing(connect()) as connection, connection:
+    with _write_lock, closing(connect()) as connection, connection:
         cursor = connection.execute(
             """INSERT INTO snapshots (period_from, period_to, generated_at, metadata)
             VALUES (?, ?, ?, ?) ON CONFLICT(period_from, period_to) DO UPDATE SET
@@ -239,7 +243,7 @@ def save_snapshot(metadata: SnapshotMetadata) -> None:
 
 def load_snapshots(period: Period | None = None) -> list[SnapshotMetadata]:
     # One read transaction keeps metadata and members from the same committed generation.
-    with closing(connect()) as connection, connection:
+    with _write_lock, closing(connect()) as connection, connection:
         connection.execute("BEGIN")
         result: list[SnapshotMetadata] = []
         query, parameters = "SELECT * FROM snapshots", ()
@@ -253,7 +257,7 @@ def load_snapshots(period: Period | None = None) -> list[SnapshotMetadata]:
             missing: list[str] = []
             unavailable: list[UnavailableUser] = []
             provisional = False
-            closed_at = (datetime.fromisoformat(end) + timedelta(days=1)).timestamp()
+            closed_at = _period_closed_at(end)
             member_rows = cast(
                 list[MemberRow],
                 connection.execute(

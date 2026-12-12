@@ -14,7 +14,7 @@ import time
 import urllib.error
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import cast
@@ -42,10 +42,10 @@ contributionsCollection(from: $from, to: $to) {
   contributionCalendar { totalContributions }
   restrictedContributionsCount
 }"""
-next_request_at = 0.0
 refresh_cache = False
 API_ATTEMPTS = 5
-HTTP_BAD_REQUEST = 400
+HTTP_OK_MIN = 200
+HTTP_OK_MAX = 299
 HTTP_FORBIDDEN = 403
 HTTP_TOO_MANY_REQUESTS = 429
 SEARCH_RESULT_LIMIT = 1000
@@ -59,6 +59,79 @@ _connections_lock = threading.Lock()
 _open_connections: list[http.client.HTTPSConnection] = []
 
 
+@dataclass(frozen=True)
+class LimiterState:
+    limit: int
+    in_flight: int = 0
+    success_streak: int = 0
+    cooldown_until: float = 0.0
+
+    @property
+    def mode(self) -> str:
+        if self.cooldown_until > 0:
+            return "cooling_down"
+        if self.in_flight >= self.limit:
+            return "saturated"
+        return "ready"
+
+
+def can_acquire(state: LimiterState, now: float) -> tuple[bool, float]:
+    if state.in_flight < state.limit and now >= state.cooldown_until:
+        return True, 0.0
+    return False, max(0.0, state.cooldown_until - now)
+
+
+def limiter_on_acquire(state: LimiterState) -> LimiterState:
+    return replace(state, in_flight=state.in_flight + 1)
+
+
+def limiter_on_release(state: LimiterState) -> LimiterState:
+    return replace(state, in_flight=max(0, state.in_flight - 1))
+
+
+@dataclass(frozen=True)
+class LimiterConfig:
+    min_concurrency: int = 1
+    max_concurrency: int = 3
+    ramp_up_after: int = 10
+
+
+def limiter_on_success(
+    state: LimiterState,
+    *,
+    remaining: int | None,
+    reset_delay: float,
+    now: float,
+    config: LimiterConfig,
+) -> tuple[LimiterState, bool]:
+    if remaining == 0:
+        return (
+            replace(
+                state,
+                limit=config.min_concurrency,
+                success_streak=0,
+                cooldown_until=max(state.cooldown_until, now + reset_delay),
+            ),
+            False,
+        )
+    if remaining is not None and remaining < LOW_RATE_LIMIT_THRESHOLD:
+        return replace(state, success_streak=0), False
+    if state.limit >= config.max_concurrency:
+        return replace(state, success_streak=0), False
+    streak = state.success_streak + 1
+    if streak >= config.ramp_up_after and state.limit < config.max_concurrency:
+        return replace(state, limit=state.limit + 1, success_streak=0), True
+    return replace(state, success_streak=streak), False
+
+
+def limiter_on_throttle(
+    state: LimiterState, *, delay: float, limited: bool, now: float, min_concurrency: int
+) -> LimiterState:
+    limit = max(min_concurrency, state.limit // 2) if limited else state.limit
+    streak = 0 if limited else state.success_streak
+    return replace(state, limit=limit, success_streak=streak, cooldown_until=max(state.cooldown_until, now + delay))
+
+
 class AdaptiveLimiter:
     """Thread-safe AIMD concurrency limiter driven by GitHub rate-limit headers."""
 
@@ -69,78 +142,89 @@ class AdaptiveLimiter:
         initial_concurrency: int = 2,
         ramp_up_after: int = 10,
     ) -> None:
+        if not 1 <= min_concurrency <= initial_concurrency <= max_concurrency:
+            raise ValueError("Invalid concurrency bounds")
         self.min_concurrency = min_concurrency
         self.max_concurrency = max_concurrency
-        self.limit = initial_concurrency
         self.ramp_up_after = ramp_up_after
-        self.in_flight = 0
-        self.success_streak = 0
+        self._config = LimiterConfig(min_concurrency, max_concurrency, ramp_up_after)
+        self._state = LimiterState(limit=initial_concurrency)
         self._logged_wait_until = 0.0
         self._condition = threading.Condition()
 
-    def reset(self, initial_concurrency: int = 2) -> None:
+    @property
+    def limit(self) -> int:
         with self._condition:
-            self.limit = initial_concurrency
-            self.in_flight = 0
-            self.success_streak = 0
+            return self._state.limit
+
+    @property
+    def cooldown_until(self) -> float:
+        with self._condition:
+            return self._state.cooldown_until
+
+    def reset(self, initial_concurrency: int = 2) -> None:
+        clamped = max(self.min_concurrency, min(self.max_concurrency, initial_concurrency))
+        with self._condition:
+            self._state = LimiterState(limit=clamped)
             self._logged_wait_until = 0.0
             self._condition.notify_all()
 
     @contextmanager
     def slot(self) -> Iterator[None]:
-        global next_request_at
         while True:
             should_log = False
+            target_deadline = 0.0
             with self._condition:
-                while self.in_flight >= self.limit:
+                while self._state.in_flight >= self._state.limit:
                     self._condition.wait()
-                wait = next_request_at - time.time()
-                if wait <= 0:
-                    self.in_flight += 1
+                now = time.time()
+                ready, wait = can_acquire(self._state, now)
+                if ready:
+                    self._state = limiter_on_acquire(self._state)
                     break
-                if next_request_at > self._logged_wait_until:
-                    self._logged_wait_until = next_request_at
+                target_deadline = self._state.cooldown_until
+                if target_deadline > self._logged_wait_until:
+                    self._logged_wait_until = target_deadline
                     should_log = True
             if should_log:
                 print(f"GitHub retry/limit; waiting {wait:.1f}s", flush=True)
             time.sleep(wait)
             with self._condition:
-                if next_request_at - time.time() <= wait:
-                    next_request_at = 0.0
+                if self._state.cooldown_until == target_deadline:
+                    self._state = replace(self._state, cooldown_until=0.0)
         try:
             yield
         finally:
             with self._condition:
-                self.in_flight -= 1
+                self._state = limiter_on_release(self._state)
                 self._condition.notify_all()
 
     def on_success(self, headers: Mapping[str, str]) -> None:
-        global next_request_at
         remaining: int | None = None
         if "x-ratelimit-remaining" in headers:
             with suppress(ValueError):
                 remaining = int(headers["x-ratelimit-remaining"])
+        reset_delay = retry_delay(headers, 0, True) if remaining == 0 else 0.0
         with self._condition:
-            if remaining == 0:
-                next_request_at = max(next_request_at, time.time() + retry_delay(headers, 0, True))
-                self.limit = self.min_concurrency
-                self.success_streak = 0
-                return
-            if remaining is not None and remaining < LOW_RATE_LIMIT_THRESHOLD:
-                self.success_streak = 0
-                return
-            self.success_streak += 1
-            if self.success_streak >= self.ramp_up_after and self.limit < self.max_concurrency:
-                self.limit += 1
-                self.success_streak = 0
+            self._state, woke = limiter_on_success(
+                self._state,
+                remaining=remaining,
+                reset_delay=reset_delay,
+                now=time.time(),
+                config=self._config,
+            )
+            if woke:
+                self._condition.notify_all()
 
     def on_throttle(self, delay: float, limited: bool) -> None:
-        global next_request_at
         with self._condition:
-            if limited:
-                self.limit = max(self.min_concurrency, self.limit // 2)
-                self.success_streak = 0
-            next_request_at = max(next_request_at, time.time() + delay)
+            self._state = limiter_on_throttle(
+                self._state,
+                delay=delay,
+                limited=limited,
+                now=time.time(),
+                min_concurrency=self.min_concurrency,
+            )
 
 
 limiter = AdaptiveLimiter()
@@ -193,7 +277,9 @@ def cache_key(key: object) -> str:
 
 def contribution_ttl(period: Period, *, today: datetime.date | None = None) -> int | None:
     current_day = datetime.datetime.now(datetime.UTC).date() if today is None else today
-    historical = datetime.datetime.fromisoformat(period["to"]).date() < current_day
+    parsed_to = datetime.datetime.fromisoformat(period["to"])
+    end_date = (parsed_to.astimezone(datetime.UTC) if parsed_to.tzinfo is not None else parsed_to).date()
+    historical = end_date < current_day
     return None if historical else 3600
 
 
@@ -262,7 +348,14 @@ def fetch_users(profiles: list[Profile], period: Period) -> dict[str, ObservedUs
         message = str(error).lower()
         splittable = isinstance(error, TimeoutError) or any(
             term in message
-            for term in ("resource_limits_exceeded", "timeout", "something went wrong", "http 502", "http 504")
+            for term in (
+                "resource_limits_exceeded",
+                "timeout",
+                "timed out",
+                "something went wrong",
+                "http 502",
+                "http 504",
+            )
         )
         if not splittable or len(missing) == 1:
             raise
@@ -310,50 +403,56 @@ def fetch_api(query: str, variables: dict[str, str | None]) -> dict[str, object]
     for attempt in range(API_ATTEMPTS):
         limited, response_headers = False, {}
         failure: object = None
-        try:
-            with limiter.slot():
+        with limiter.slot():
+            try:
                 status, response_headers, body = _post_graphql(payload, headers)
-            if status >= HTTP_BAD_REQUEST:
-                limited = _http_status_retry_details(status, response_headers, body)
-                failure = f"HTTP {status}"
-            else:
-                result = cast(GraphQLResponse, json.loads(body))
-                result_data, limited, failure = _graphql_response(result)
-                if result_data is not None:
-                    limiter.on_success(response_headers)
-                    return result_data
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            http.client.HTTPException,
-            ConnectionError,
-            OSError,
-            json.JSONDecodeError,
-            UnicodeDecodeError,
-        ) as error:
-            _discard_connection()
-            failure = error
-        if attempt == API_ATTEMPTS - 1:
-            raise RuntimeError(f"GitHub request failed after five attempts: {failure}")
-        limiter.on_throttle(retry_delay(response_headers, attempt, limited), limited)
+                if not HTTP_OK_MIN <= status <= HTTP_OK_MAX:
+                    limited = _http_status_retry_details(status, response_headers, body)
+                    failure = f"HTTP {status}"
+                else:
+                    result = cast(GraphQLResponse, json.loads(body))
+                    result_data, limited, failure = _graphql_response(result)
+                    if result_data is not None:
+                        limiter.on_success(response_headers)
+                        return result_data
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                http.client.HTTPException,
+                ConnectionError,
+                OSError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+            ) as error:
+                _discard_connection()
+                failure = error
+            if attempt == API_ATTEMPTS - 1:
+                raise RuntimeError(f"GitHub request failed after five attempts: {failure}")
+            limiter.on_throttle(retry_delay(response_headers, attempt, limited), limited)
     raise RuntimeError("GitHub request retry loop ended unexpectedly")
 
 
-def _graphql_response(result: GraphQLResponse) -> tuple[dict[str, object] | None, bool, str | None]:
-    errors = result.get("errors", [])
+def _graphql_response(result: object) -> tuple[dict[str, object] | None, bool, str | None]:
+    if not isinstance(result, dict):
+        raise RuntimeError("GitHub returned a non-object JSON payload")
+    typed_result = cast(GraphQLResponse, result)
+    errors = typed_result.get("errors", [])
     if errors:
         message = json.dumps(errors)
-        limited = any(error.get("type") == "RATE_LIMITED" for error in errors) or "rate limit" in message.lower()
-        data = result.get("data")
+        limited = (
+            any(isinstance(error, dict) and error.get("type") == "RATE_LIMITED" for error in errors)
+            or "rate limit" in message.lower()
+        )
+        data = typed_result.get("data")
         if not limited and _only_missing_alias_errors(errors, data):
             assert isinstance(data, dict)
             return data, False, message
         if not limited:
             if "timeout" in message.lower() or "something went wrong" in message.lower():
-                raise TimeoutError(message)
+                return None, False, message
             raise RuntimeError(message)
         return None, True, message
-    data = result.get("data")
+    data = typed_result.get("data")
     if not isinstance(data, dict):
         raise RuntimeError("GitHub returned no data object")
     return data, False, None
@@ -770,6 +869,26 @@ def _location_search_bases(country: LocationConfig) -> list[str]:
     ]
 
 
+def _run_search_partitions(
+    executor: concurrent.futures.ThreadPoolExecutor,
+    search: ProfileSearch,
+    initial_tasks: list[SearchPartition],
+) -> None:
+    in_flight: set[concurrent.futures.Future[list[SearchPartition]]] = {
+        executor.submit(search.collect_partition, *task) for task in initial_tasks
+    }
+    try:
+        while in_flight:
+            done, in_flight = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                for child in future.result():
+                    in_flight.add(executor.submit(search.collect_partition, *child))
+    except BaseException:
+        for pending in in_flight:
+            pending.cancel()
+        raise
+
+
 def collect_profiles() -> tuple[list[Profile], list[dict[str, str | int]]]:
     config = cast(Config, json.loads(Path("config.json").read_text(encoding="utf-8")))
     country = config["locations"][0]
@@ -784,23 +903,16 @@ def collect_profiles() -> tuple[list[Profile], list[dict[str, str | int]]]:
     with concurrent.futures.ThreadPoolExecutor(max_workers=limiter.max_concurrency) as executor:
         max_futures = [executor.submit(_fetch_max_followers, base) for base in bases]
         initial_tasks: list[SearchPartition] = []
-        for base, future in zip(bases, max_futures, strict=True):
-            max_followers = future.result()
-            if max_followers is not None:
-                initial_tasks.append((base, 0, max_followers, None, None))
-        in_flight: set[concurrent.futures.Future[list[SearchPartition]]] = {
-            executor.submit(search.collect_partition, *task) for task in initial_tasks
-        }
         try:
-            while in_flight:
-                done, in_flight = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
-                for future in done:
-                    for child in future.result():
-                        in_flight.add(executor.submit(search.collect_partition, *child))
+            for base, future in zip(bases, max_futures, strict=True):
+                max_followers = future.result()
+                if max_followers is not None:
+                    initial_tasks.append((base, 0, max_followers, None, None))
         except BaseException:
-            for pending in in_flight:
+            for pending in max_futures:
                 pending.cancel()
             raise
+        _run_search_partitions(executor, search, initial_tasks)
     if not search.users:
         raise RuntimeError("Empty country search")
     if len({user["login"].lower() for user in search.users.values()}) != len(search.users):
@@ -824,16 +936,23 @@ def collect_ranking(period: Period, expand: bool = False) -> None:
     if batches:
         with concurrent.futures.ThreadPoolExecutor(max_workers=limiter.max_concurrency) as executor:
             futures = [executor.submit(fetch_users, batch, period) for batch in batches]
-            for future in concurrent.futures.as_completed(futures):
-                users.update(future.result())
-                completed_batches += 1
-                completed_users = min(completed_batches * CONTRIBUTION_BATCH_SIZE, len(missing))
-                elapsed = time.monotonic() - fetching_started
-                eta = datetime.timedelta(seconds=round(elapsed * (len(missing) - completed_users) / completed_users))
-                print(
-                    f"Contributions fetched: {len(users)}/{len(profiles)}; concurrency={limiter.limit}; ETA ~{eta}",
-                    flush=True,
-                )
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    users.update(future.result())
+                    completed_batches += 1
+                    completed_users = min(completed_batches * CONTRIBUTION_BATCH_SIZE, len(missing))
+                    elapsed = time.monotonic() - fetching_started
+                    eta = datetime.timedelta(
+                        seconds=round(elapsed * (len(missing) - completed_users) / completed_users)
+                    )
+                    print(
+                        f"Contributions fetched: {len(users)}/{len(profiles)}; concurrency={limiter.limit}; ETA ~{eta}",
+                        flush=True,
+                    )
+            except BaseException:
+                for pending in futures:
+                    pending.cancel()
+                raise
     records: list[RankingUser] = [{**user, "followers": user["followers"]["totalCount"]} for user in users.values()]
     unavailable_users: list[UnavailableUser] = [
         {
