@@ -624,31 +624,24 @@ def build_report_files(metadata: SnapshotMetadata, previous: SnapshotMetadata | 
             if previous is not None
             else None
         )
-        if previous_ranks is not None:
-            table = [
-                f"| Rank | Change | User | {label} | Restricted detail | Total | Followers |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
-            ]
-        else:
-            table = [
-                f"| Rank | User | {label} | Restricted detail | Total | Followers |",
-                "| --- | --- | --- | --- | --- | --- |",
-            ]
+        change_header = " Change |" if previous_ranks is not None else ""
+        change_sep = " --- |" if previous_ranks is not None else ""
+        table = [
+            f"| Rank |{change_header} User | {label} | Restricted detail | Total | Followers |",
+            f"| --- |{change_sep} --- | --- | --- | --- | --- |",
+        ]
         rows = []
         for current_rank, user in _ranked_users(metadata["users"], metric):
-            if previous_ranks is not None:
-                change = _format_rank_change(current_rank, previous_ranks.get(user["id"]))
-                rows.append(
-                    f"| {current_rank} | {change} | [{user['login']}](https://github.com/{user['login']}) | "
-                    f"{contribution_count(user, 'visibleContributions')} | {user['restrictedContributionsCount']} | "
-                    f"{user['totalContributions']} | {user['followers']} |"
-                )
-            else:
-                rows.append(
-                    f"| {current_rank} | [{user['login']}](https://github.com/{user['login']}) | "
-                    f"{contribution_count(user, 'visibleContributions')} | {user['restrictedContributionsCount']} | "
-                    f"{user['totalContributions']} | {user['followers']} |"
-                )
+            change_cell = (
+                f" {_format_rank_change(current_rank, previous_ranks.get(user['id']))} |"
+                if previous_ranks is not None
+                else ""
+            )
+            rows.append(
+                f"| {current_rank} |{change_cell} [{user['login']}](https://github.com/{user['login']}) | "
+                f"{contribution_count(user, 'visibleContributions')} | {user['restrictedContributionsCount']} | "
+                f"{user['totalContributions']} | {user['followers']} |"
+            )
         summary += [
             f"## Top 100 — {title}",
             "",
