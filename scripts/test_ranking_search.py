@@ -205,6 +205,32 @@ class SearchTest(unittest.TestCase):
             ):
                 ranking.collect_profiles()
 
+    def test_geometric_split_handles_wide_follower_range_concurrently(self):
+        profiles = [
+            {"id": f"ID-{i}", "login": f"u{i}", "followers": {"totalCount": 4000 if i == 0 else i % 3}}
+            for i in range(1200)
+        ]
+
+        def api(query: str, variables: dict[str, str | int | None]) -> dict[str, object]:
+            q = variables["q"]
+            if not isinstance(q, str):
+                raise AssertionError("expected search query")
+            if "first: 1)" in query:
+                return {"search": {"nodes": [{"followers": {"totalCount": 4000}}]}}
+            match = re.search(r"followers:(\d+)\.\.(\d+)", q)
+            if match is None:
+                raise AssertionError("expected follower partition")
+            low, high = map(int, match.groups())
+            selected = [p for p in profiles if low <= p["followers"]["totalCount"] <= high]
+            return search_page(selected, variables)
+
+        with patch.object(ranking, "api", side_effect=api), patch("builtins.print"):
+            users, partitions = ranking.collect_profiles()
+        self.assertEqual(len(users), 1200)
+        self.assertTrue(all(isinstance(p["userCount"], int) and p["userCount"] <= 1000 for p in partitions))
+        # Geometric split should finish in far fewer partitions than linear halving of 0..4000.
+        self.assertLessEqual(len(partitions), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

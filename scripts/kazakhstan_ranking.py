@@ -200,7 +200,7 @@ def contribution_ttl(period: Period) -> int | None:
 
 def read_cache(key: str, ttl: int | None) -> dict[str, object] | None:
     if not refresh_cache:
-        with closing(store.connect()) as connection:
+        with _store_lock, closing(store.connect()) as connection:
             row = cast(
                 tuple[float, str] | None,
                 connection.execute("SELECT fetched_at, data FROM responses WHERE key = ?", (key,)).fetchone(),
@@ -211,7 +211,7 @@ def read_cache(key: str, ttl: int | None) -> dict[str, object] | None:
 
 
 def write_cache(entries: dict[str, dict[str, object]]) -> None:
-    with closing(store.connect()) as connection, connection:
+    with _store_lock, closing(store.connect()) as connection, connection:
         connection.execute("DELETE FROM responses WHERE fetched_at < ?", (time.time() - 86400,))
         connection.executemany(
             "INSERT OR REPLACE INTO responses VALUES (?, ?, ?)",
@@ -665,37 +665,46 @@ def _keep_profile(user: Profile, users: dict[str, Profile], country: LocationCon
         users[user["id"]] = {**user, "_profileFetchedAt": fetched_at}
 
 
+SearchPartition = tuple[str, int, int, datetime.date | None, datetime.date | None]
+
+
+def _split_bounds(
+    low: int, high: int, created_start: datetime.date | None, created_end: datetime.date | None
+) -> list[tuple[int, int, datetime.date | None, datetime.date | None]]:
+    if low != high:
+        # Geometric midpoint splits dense low-follower buckets in far fewer steps than linear halving.
+        middle = max(low, min(high - 1, math.isqrt((low + 1) * (high + 1)) - 1))
+        return [(low, middle, None, None), (middle + 1, high, None, None)]
+    start = created_start or datetime.date(2008, 1, 1)
+    end = created_end or datetime.datetime.now(datetime.UTC).date()
+    if start == end:
+        raise RuntimeError(f"Search limit exceeded at {low} followers on {start}")
+    # Account creation skews heavily toward recent years, so split 2/3 toward the end.
+    span = (end - start).days
+    middle = start + datetime.timedelta(days=min(span - 1, (span * 2) // 3))
+    return [
+        (low, high, start, middle),
+        (low, high, middle + datetime.timedelta(days=1), end),
+    ]
+
+
 @dataclass
 class ProfileSearch:
-    base: str
     query: str
     country: LocationConfig
     users: dict[str, Profile] = field(default_factory=dict)
     partitions: list[dict[str, str | int]] = field(default_factory=list)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def _split(
-        self, low: int, high: int, created_start: datetime.date | None, created_end: datetime.date | None
-    ) -> None:
-        if low != high:
-            # Geometric midpoint splits dense low-follower buckets in far fewer steps than linear halving.
-            middle = max(low, min(high - 1, math.isqrt((low + 1) * (high + 1)) - 1))
-            self.collect(low, middle)
-            self.collect(middle + 1, high)
-            return
-        start = created_start or datetime.date(2008, 1, 1)
-        end = created_end or datetime.datetime.now(datetime.UTC).date()
-        if start == end:
-            raise RuntimeError(f"Search limit exceeded at {low} followers on {start}")
-        # Account creation skews heavily toward recent years, so split 2/3 toward the end.
-        span = (end - start).days
-        middle = start + datetime.timedelta(days=min(span - 1, (span * 2) // 3))
-        self.collect(low, high, start, middle)
-        self.collect(low, high, middle + datetime.timedelta(days=1), end)
-
-    def collect(
-        self, low: int, high: int, created_start: datetime.date | None = None, created_end: datetime.date | None = None
-    ) -> None:
-        query = f"{self.base} followers:{low}..{high} sort:followers-desc"
+    def collect_partition(
+        self,
+        base: str,
+        low: int,
+        high: int,
+        created_start: datetime.date | None = None,
+        created_end: datetime.date | None = None,
+    ) -> list[SearchPartition]:
+        query = f"{base} followers:{low}..{high} sort:followers-desc"
         if created_start is not None:
             assert created_end is not None
             query += f" created:{created_start.isoformat()}..{created_end.isoformat()}"
@@ -704,23 +713,45 @@ class ProfileSearch:
             response = api(self.query, {"q": query, "cursor": cursor})
             data = cast(SearchData, response)["search"]
             if first and data["userCount"] > SEARCH_RESULT_LIMIT:
-                self._split(low, high, created_start, created_end)
-                return
+                return [(base, *child) for child in _split_bounds(low, high, created_start, created_end)]
             if first:
-                self.partitions.append({"query": query, "userCount": data["userCount"]})
+                with self._lock:
+                    self.partitions.append({"query": query, "userCount": data["userCount"]})
             first = False
             fetched_at = cast(float, response.get("_fetchedAt", time.time()))
             for user in data["nodes"]:
                 if not user.get("id") or not user.get("login"):
                     raise RuntimeError("User search returned an account without identity")
-                _keep_profile(user, self.users, self.country, fetched_at)
-            print(f"Fetched {len(self.users)} users", flush=True)
+            with self._lock:
+                for user in data["nodes"]:
+                    _keep_profile(user, self.users, self.country, fetched_at)
+                total = len(self.users)
+            print(f"Fetched {total} users", flush=True)
             if not data["pageInfo"]["hasNextPage"]:
-                return
+                return []
             cursor = data["pageInfo"]["endCursor"]
             if not cursor or cursor in seen:
                 raise RuntimeError("GitHub pagination did not advance")
             seen.add(cursor)
+
+
+def _fetch_max_followers(base: str) -> int | None:
+    maximum = cast(
+        MaximumSearchData,
+        api(
+            """query($q: String!) {
+          search(type: USER, query: $q, first: 1) {
+            nodes { ... on User { followers { totalCount } } }
+          }
+        }""",
+            {"q": base + " sort:followers-desc"},
+        ),
+    )["search"]["nodes"]
+    if not maximum:
+        return None
+    if "followers" not in maximum[0]:
+        raise RuntimeError("Invalid country search")
+    return maximum[0]["followers"]["totalCount"]
 
 
 def collect_profiles() -> tuple[list[Profile], list[dict[str, str | int]]]:
@@ -737,30 +768,37 @@ def collect_profiles() -> tuple[list[Profile], list[dict[str, str | int]]]:
         nodes { ... on User { id login location followers { totalCount } } }
       }
     }"""
-    search = ProfileSearch("", query, country)
+    search = ProfileSearch(query, country)
 
     # Bound location groups so expanding aliases does not exceed GitHub search limits.
-    for offset in range(0, len(locations), 12):
-        base = "type:user " + " ".join(
+    bases = [
+        "type:user "
+        + " ".join(
             "location:" + (json.dumps(place, ensure_ascii=False) if " " in place else place)
             for place in locations[offset : offset + 12]
         )
-        search.base = base
-        maximum = cast(
-            MaximumSearchData,
-            api(
-                """query($q: String!) {
-          search(type: USER, query: $q, first: 1) {
-            nodes { ... on User { followers { totalCount } } }
-          }
-        }""",
-                {"q": base + " sort:followers-desc"},
-            ),
-        )["search"]["nodes"]
-        if maximum:
-            if "followers" not in maximum[0]:
-                raise RuntimeError("Invalid country search")
-            search.collect(0, maximum[0]["followers"]["totalCount"])
+        for offset in range(0, len(locations), 12)
+    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=limiter.max_concurrency) as executor:
+        max_futures = [executor.submit(_fetch_max_followers, base) for base in bases]
+        initial_tasks: list[SearchPartition] = []
+        for base, future in zip(bases, max_futures, strict=True):
+            max_followers = future.result()
+            if max_followers is not None:
+                initial_tasks.append((base, 0, max_followers, None, None))
+        in_flight: set[concurrent.futures.Future[list[SearchPartition]]] = {
+            executor.submit(search.collect_partition, *task) for task in initial_tasks
+        }
+        try:
+            while in_flight:
+                done, in_flight = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
+                for future in done:
+                    for child in future.result():
+                        in_flight.add(executor.submit(search.collect_partition, *child))
+        except BaseException:
+            for pending in in_flight:
+                pending.cancel()
+            raise
     if not search.users:
         raise RuntimeError("Empty country search")
     if len({user["login"].lower() for user in search.users.values()}) != len(search.users):
